@@ -28,7 +28,7 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo", "yolo-rest-opus")
+WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo", "yolo-rest-opus", "build-it-checked")
 
 # The command that IS the first step. A run that reaches the preflight has
 # already proved this extension is installed, so listing it as required would be

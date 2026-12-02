@@ -92,8 +92,8 @@ every later step fails loudly instead of inventing a feature.
 - **The spec must exist.** For a new feature, use `yolo`.
 - **The steps are a copy of `yolo`'s.** When `yolo` changes its `plan`,
   `tasks`, `implement` or `worktree` args, copy those changes here too. The
-  isolation, preflight and artifact-visibility tests cover both workflows, so a
-  missing block fails CI.
+  copied steps are checked against `yolo`'s by
+  `tests/test_existing_spec_workflows.py`, so drift fails CI.
 - **Every caveat in [`yolo`'s README](../yolo/README.md#caveats) applies.**
 
 ## Changelog

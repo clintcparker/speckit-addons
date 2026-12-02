@@ -1,0 +1,997 @@
+schema_version: "1.0"
+workflow:
+  id: "build-it-checked"
+  name: "Existing spec to PR, unattended, with review and QA, on a pinned model"
+  version: "0.1.0"
+  author: "clintcparker"
+  description: "send-it-checked for a feature that is already specified: worktree → plan → tasks → screenshots → implement → review → QA → screenshots → ship, every step on a pinned model (default claude-opus-5-5). Requires the `worktrees`, `screenshots`, `ship`, `staff-review` and `qa` extensions."
+  # Every command step inherits this. Without it the claude integration passes no
+  # --model, and `claude -p` falls back to whatever the account default is. The
+  # point of this workflow is to design the spec on one model and build on another.
+  model: "{{ inputs.model }}"
+
+requires:
+  # Same floor as yolo and send-it: engine-side ``integration: "auto"``.
+  #
+  # The `screenshots` extension is a hard dependency -- the two capture steps
+  # fail at dispatch without it -- and as of 0.3.0 so is `worktrees`, for the
+  # first step. Neither can be declared here: `requires` recognizes only
+  # speckit_version and integrations, and an unknown key is a validation
+  # error. See this workflow's README.
+  speckit_version: ">=0.8.12"
+  integrations:
+    # Advisory compatibility hint, not a closed set.
+    # The default model is a Claude model id: on another integration, pass
+    # -i model=<that agent's model name>.
+    any:
+      - "claude"
+
+inputs:
+  spec:
+    type: string
+    required: true
+    prompt: "Describe what you want to build"
+  integration:
+    type: string
+    default: "auto"
+    prompt: "Integration to use (e.g. claude, copilot, gemini; 'auto' uses the project's initialized integration)"
+  target_branch:
+    type: string
+    default: "main"
+    prompt: "Branch the pull request should target"
+  model:
+    type: string
+    default: "claude-opus-5-5"
+    prompt: "Model every step runs on (passed to the agent CLI as --model)"
+
+steps:
+  # Worktree isolation is a STEP, not an inherited hook side-effect.
+  #
+  # The global before_specify hook in .specify/extensions.yml only fires when a run
+  # actually starts at specify. A resumed run, or a fix-up run over a feature that was
+  # already specified, enters at a later step, never triggers the hook, and executes
+  # entirely in the primary checkout. That is not recoverable after the fact unless the
+  # primary happens to be clean: create-worktree.sh's header states the invariant — a
+  # branch can live in exactly one worktree, so a `git checkout -b` in the primary
+  # makes `git worktree add` impossible for that same branch until the primary moves
+  # off it.
+  #
+  # This step is idempotent (see speckit.worktrees.create Outline step 0). When the
+  # before_specify hook has already fired, it finds the session inside a worktree and
+  # no-ops, so declaring both costs nothing.
+  #
+  # Where the later steps actually run depends on the `session` field this step reports,
+  # and in an unattended run it is usually NOT the worktree. Moving the session needs the
+  # EnterWorktree tool, which requires interactive approval that nobody is here to give,
+  # so the normal outcome is worktree_isolation=created with session=primary: the branch
+  # lives in its worktree and the session's working directory is still the primary
+  # checkout. The SPECIFY_INIT_DIR / SPECIFY_FEATURE_DIRECTORY overrides this step emits
+  # close only half of that gap. `.specify/scripts/**` reads them; nothing else does, so
+  # every plain git, gh, build and test command a later step runs still resolves against
+  # the primary unless that step directs it at the worktree by hand — which is what the
+  # WORKTREE DISCIPLINE block in every step below exists to make it do (issue #5).
+  # Nothing enforces either half, which is why ship surfaces session=primary in the pull
+  # request description. Do not add a step that assumes the primary checkout is on the
+  # feature branch either.
+  - id: worktree
+    command: speckit.worktrees.create
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        UNATTENDED RUN — no user is present; never prompt and never ask which layout.
+
+        PREFLIGHT — DO THIS FIRST, BEFORE THE LOCK AND BEFORE CREATING ANYTHING. Every
+        step after this one dispatches a command that an extension provides, and a
+        command whose extension is not installed does NOT fail the run: the engine
+        reports `Unknown command: /speckit-<name>` and the workflow moves straight on to
+        the next step and finishes with status "completed". The steps most likely to be
+        lost are the last ones, which have nothing after them to notice — an observed run
+        lost `review`, `qa` AND `ship` this way, reported success after 93 minutes,
+        opened no pull request, left the work stranded on a branch nobody was told about
+        and held the run lock until it expired. Nothing else in this workflow checks, so
+        check here, where stopping is still free.
+
+        List what is installed: `ls .specify/extensions/` in the primary checkout. Each
+        installed extension is a directory named for its id, and the command files under
+        it are what dispatch resolves against, so that listing is the check. Corroborate
+        with `specify extension list` when the CLI is on PATH, but do not substitute one
+        for the other, and never infer availability from this workflow's README or from a
+        catalog being registered — registering a catalog is not installing an extension,
+        and the extension ids are not always the command names (`screenshots` provides
+        `speckit.screenshots.capture`).
+
+        REQUIRED — each of these backs a step below: `screenshots` (screenshots-before,
+        screenshots-after), `staff-review` (review), `qa` (qa), `ship` (ship). If ANY is
+        missing, STOP HERE: acquire no lock, create no worktree, write no run context,
+        commit nothing. Report every missing id in one message — not just the first one
+        found — each with `specify extension add <id>`, plus the catalog registration
+        from this workflow's README when `specify extension search <id>` cannot find it.
+        Stopping costs the user a minute; continuing costs a full unattended run whose
+        only product is a branch nobody knows about. `worktrees` needs no check: this
+        step is its command, so reading this proves it is installed.
+
+        DEGRADED, NOT FATAL — `git`. Nothing dispatches its commands, but
+        `create-worktree.sh --from-description` delegates branch naming to
+        `.specify/extensions/git/scripts/bash/create-new-feature-branch.sh` and exits 1
+        with `requires the git extension` without it. If that path is absent, do not stop
+        and do not call `--from-description` at all: derive the branch name yourself per
+        Outline step 1, pass it as a plain branch name, and report
+        `git_extension=absent` in the fields block so the ship step can say in the pull
+        request that this branch's number was hand-derived rather than produced by the
+        numbering the rest of the repo uses.
+
+        ACQUIRE LOCK — after determining the branch name (Outline step 1) and before
+        creating anything (step 3), generate a run_id (format: <utc-timestamp>-<branch>,
+        e.g. 20260812T112100Z-005-user-auth) and call acquire-lock.sh --run-id "$RUN_ID"
+        --pid "$PPID" (Outline step 2). Pass $PPID, never $$: every command here runs in a
+        shell that exits as soon as it returns, so $$ names a process that is already dead
+        by the next step and a lock stamped with it looks stale to every later run. $PPID
+        is the agent process, which lives for the whole run.
+
+        Exit code 3 means a live concurrent run holds the lock — either its process is
+        alive or its lock is younger than lock_ttl_minutes: report the conflict naming the
+        existing run_id and pid, and STOP — do not create the worktree, do not pass
+        --force. Skip this step only when step 0 determined worktree_isolation=already.
+        Pass $RUN_ID to write-run-context.sh via --run-id in step 5 so the lock and run
+        context share the same identifier; that file is where the step which releases the
+        lock at the end of this workflow reads it from.
+
+        Ensure this session is inside a feature worktree before any later step touches
+        the repo. Follow the command's Outline step 0 case detection: no-op if already
+        isolated; use the existing BRANCH NAME if the primary checkout is on a feature
+        branch.
+
+        EXISTING FEATURE ONLY — this workflow has no specify step. It builds a feature that
+        is already specified, so NEVER call --from-description and never mint a new
+        branch or feature number. If the session is not already in a feature worktree and
+        the primary is on the base ref with no feature branch, there is nothing to build:
+        report worktree_isolation=failed reason=no_feature, do NOT write a run context,
+        and stop. Every later step fails loudly when it finds no run context, which is the
+        intended outcome — the right workflow for a new feature is `send-it-checked`.
+
+        If the feature branch is already checked out in the primary, take the recovery
+        path only when `git status --porcelain` and `git stash list` are BOTH empty:
+        move the primary to the base ref, attach the worktree, enter it, and report
+        worktree_isolation=recovered naming the base ref the primary now sits on. If
+        either is non-empty, do NOT force it and do NOT move the primary — report
+        worktree_isolation=failed with the branch name and continue the workflow in
+        place.
+
+        EnterWorktree needs interactive approval and nobody is here to give it, so expect
+        the call to be refused and expect session=primary. That is the normal outcome of
+        an unattended run, not a failure — but do NOT let the spec land in the primary
+        checkout because of it. Emit SPECIFY_INIT_DIR and SPECIFY_FEATURE_DIRECTORY in the
+        fields block exactly as Outline step 4 requires, and export SPECIFY_INIT_DIR for
+        every .specify/scripts/** invocation from here to the end of the run.
+
+        REPORT, DO NOT REMEDY. Creating the branch inside its worktree is this step's whole
+        mandate. If the resolved base ref lags a local branch of the same name, or the spec
+        description names gitignored or untracked paths that cannot exist in a fresh
+        worktree, NAME them and move on: no merge, rebase, cherry-pick, reset or pull to
+        close the gap, and no copying untracked files across. "Never prompt" is not licence
+        to act unilaterally.
+
+        WORKTREE DISCIPLINE — the overrides are not isolation, and the report must say
+        so. SPECIFY_INIT_DIR and SPECIFY_FEATURE_DIRECTORY are honored only by
+        `.specify/scripts/**`; with session=primary every plain `git`, `gh`, build and
+        test command a later step runs still resolves against the primary checkout unless
+        that step directs it at the worktree (`git -C <path>`, or `cd <path>` first).
+        Report the worktree path in the fields block as `worktree_path=<path>` alongside
+        the two overrides, and state the invariant every later step inherits: all writes
+        happen in this run's worktree on this run's branch, and a step about to write in
+        the primary checkout has failed rather than found a workaround.
+
+        PIN THE FEATURE — take Outline step 5 on every path out of this command, including
+        worktree_isolation=failed: write the run context with write-run-context.sh
+        --run-id "$RUN_ID" and report run_context=<path> in the fields block. Every later
+        step of this workflow resolves FEATURE_DIR from that file and has nothing else to
+        go on. If the script exits 3, another unattended run owns the pointer in this
+        primary checkout — report run_context=collision naming both branches, and do NOT
+        pass --force.
+
+        Carry worktree_isolation, session AND run_context forward, so the ship step can
+        surface a recovered, failed, degraded, or collided outcome in the pull request
+        description.
+
+  # There is no specify step: the feature's spec.md must already exist, and `plan`
+  # fails loudly when it does not (SPEC REQUIRED). That and the pinned model are the
+  # whole difference from send-it-checked — keep the steps below in step with its.
+  #
+  # Every step below re-states the same FEATURE IDENTITY block. That is not an oversight:
+  # the workflow engine has no step-output templating, so a step receives nothing but its
+  # own args — not the worktree step's report, not the previous step's output. Each one has
+  # to be told, in its own args, where to find the run context. See issue #1.
+  - id: plan
+    command: speckit.plan
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        {{ inputs.spec }}
+
+        --- RUN CONTROL (not part of the feature description above) ---
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The worktree
+        step pinned this run's feature to `.specify/run-context.json`; look for it under
+        $SPECIFY_INIT_DIR first, then in the current directory, then in the primary
+        checkout. Take `branch`, `feature_dir` and `worktree_path` from it, and export
+        SPECIFY_INIT_DIR=<worktree_path> (when non-empty) and
+        SPECIFY_FEATURE_DIRECTORY=<feature_dir> for every `.specify/scripts/**` invocation
+        this step makes.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`, or
+        from the newest directory under `specs/`. Right after a merge all three name the
+        PREVIOUS feature, and this run's session is usually standing in the primary
+        checkout, where that is exactly what they name. A helper script exiting 0 is not
+        evidence it found the right feature: `setup-plan.sh` exits 0 on the wrong one and
+        plants a template `plan.md` there.
+
+        If a script resolves a feature the run context does not name, it has found the wrong
+        one: FAIL THIS STEP LOUDLY, naming both the resolved feature and the pinned one, and
+        do not adopt it. If no run context file can be found at all, fail the same way
+        rather than guessing.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        SPEC REQUIRED — this workflow has no specify step. Before anything else, confirm
+        `<feature_dir>/spec.md` exists and is not empty. If it is missing, FAIL THIS STEP
+        LOUDLY naming the path; do not write a spec yourself and do not plan from the
+        feature description above alone.
+
+        PRIOR WORK — if `feature_dir` already contains a completed `plan.md` from a prior
+        run, adopt it without regenerating. Note the adoption in the step output and
+        continue. Only run the full plan command when `plan.md` does not exist or is empty.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after completing this step's work, commit any new or modified files
+        to the feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(plan): add implementation plan for <feature-name>`). Skip silently if
+        there is nothing to commit. Do not prompt — treat the optional git auto-commit hook
+        as answered YES.
+
+        UNATTENDED RUN — no user is present; never pause for input and never ask a question.
+        Make every judgment call yourself, record it and its reasoning in the artifact, and
+        flag it as an open decision the ship step should surface in the PR description.
+
+  - id: tasks
+    command: speckit.tasks
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        {{ inputs.spec }}
+
+        --- RUN CONTROL (not part of the feature description above) ---
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The worktree
+        step pinned this run's feature to `.specify/run-context.json`; look for it under
+        $SPECIFY_INIT_DIR first, then in the current directory, then in the primary
+        checkout. Take `branch`, `feature_dir` and `worktree_path` from it, and export
+        SPECIFY_INIT_DIR=<worktree_path> (when non-empty) and
+        SPECIFY_FEATURE_DIRECTORY=<feature_dir> for every `.specify/scripts/**` invocation
+        this step makes.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`, or
+        from the newest directory under `specs/`. Right after a merge all three name the
+        PREVIOUS feature, and this run's session is usually standing in the primary
+        checkout, where that is exactly what they name. A helper script exiting 0 is not
+        evidence it found the right feature.
+
+        If a script resolves a feature the run context does not name, it has found the wrong
+        one: FAIL THIS STEP LOUDLY, naming both the resolved feature and the pinned one, and
+        do not adopt it. If no run context file can be found at all, fail the same way
+        rather than guessing.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        PRIOR WORK — if `feature_dir` already contains a completed `tasks.md` from a prior
+        run, adopt it without regenerating. Note the adoption in the step output and
+        continue. Only run the full tasks command when `tasks.md` does not exist or is empty.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after completing this step's work, commit any new or modified files
+        to the feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(tasks): add task list for <feature-name>`). Skip silently if there is
+        nothing to commit. Do not prompt — treat the optional git auto-commit hook as
+        answered YES.
+
+        UNATTENDED RUN — no user is present; never pause for input and never ask a question.
+        Make every judgment call yourself, record it and its reasoning in the artifact, and
+        flag it as an open decision the ship step should surface in the PR description.
+
+  # Baseline screenshots MUST run before implement: at this point the worktree
+  # differs from the target branch only by spec documents, so the app still
+  # renders exactly what the PR's base commit would. The command self-skips
+  # (writing screenshots/SKIPPED.md) when the spec has no UI surface.
+  # Provided by the `screenshots` extension.
+  - id: screenshots-before
+    command: speckit.screenshots.capture
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        mode: before. Target branch: {{ inputs.target_branch }}.
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The
+        worktree step pinned this run's feature to `.specify/run-context.json`; look for
+        it under $SPECIFY_INIT_DIR first, then in the current directory, then in the
+        primary checkout. Take `branch`, `feature_dir` and `worktree_path` from it, and
+        export SPECIFY_INIT_DIR=<worktree_path> (when non-empty) and
+        SPECIFY_FEATURE_DIRECTORY=<feature_dir> for every `.specify/scripts/**`
+        invocation this step makes. The manifest and the images belong under that
+        `feature_dir`, and the app to build and drive is the one in `worktree_path`.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`,
+        or from the newest directory under `specs/` — right after a merge all three name
+        the PREVIOUS feature, and this run's session is usually standing in the primary
+        checkout, where that is exactly what they name. If anything resolves a feature
+        the run context does not name, FAIL THIS STEP LOUDLY naming both rather than
+        capturing the wrong tree. If no run context file can be found at all, fail the
+        same way rather than guessing.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after the capture pass, commit any new or modified files to the
+        feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(screenshots): add before screenshots for <feature-name>`). Skip
+        silently if there is nothing to commit. Do not prompt — treat the optional git
+        auto-commit hook as answered YES.
+
+        UNATTENDED RUN — no user is present. Make every judgement call
+        (UI-relevance, which targets, what seed data) yourself and record it in
+        the manifest instead of asking. If the app profile is still
+        unconfigured, derive it and write it back rather than stopping. A
+        failure to build or start the app here means the *base* branch is
+        broken: report it and continue the workflow without baseline
+        screenshots rather than aborting.
+
+  - id: implement
+    command: speckit.implement
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        {{ inputs.spec }}
+
+        --- RUN CONTROL (not part of the feature description above) ---
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The worktree
+        step pinned this run's feature to `.specify/run-context.json`; look for it under
+        $SPECIFY_INIT_DIR first, then in the current directory, then in the primary
+        checkout. Take `branch`, `feature_dir` and `worktree_path` from it, and export
+        SPECIFY_INIT_DIR=<worktree_path> (when non-empty) and
+        SPECIFY_FEATURE_DIRECTORY=<feature_dir> for every `.specify/scripts/**` invocation
+        this step makes.
+
+        Every file this step writes belongs in the tree named by `worktree_path`. Never
+        infer the feature from the current branch, from `.specify/feature.json`, or from the
+        newest directory under `specs/`; right after a merge all three name the PREVIOUS
+        feature, and implementing against those is how a run edits the wrong tree.
+
+        If a script resolves a feature the run context does not name, it has found the wrong
+        one: FAIL THIS STEP LOUDLY, naming both the resolved feature and the pinned one, and
+        do not adopt it. If no run context file can be found at all, fail the same way
+        rather than guessing.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        PRIOR WORK — if `worktree_path` already contains uncommitted or committed changes
+        from a prior run, adopt them: rebase onto the current base ref if needed, extend or
+        complete the implementation rather than rewriting it, and extend the tests rather
+        than replacing them. Record what was inherited and what was added. Do not ask.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after the implementation is complete, commit all changes to the
+        feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        appropriate to what was implemented (e.g. `feat: implement <feature-name>`; use
+        finer-grained commits per logical unit when the changes span multiple concerns).
+        Skip silently if there is nothing to commit. Do not prompt — treat the optional git
+        auto-commit hook as answered YES.
+
+        UNATTENDED RUN — no user is present; never pause for input and never ask a question.
+        Make every judgment call yourself, record it and its reasoning in the artifact, and
+        flag it as an open decision the ship step should surface in the PR description.
+
+  # speckit.staff-review.run comes from the `staff-review` extension. It writes
+  # its report into FEATURE_DIR/reviews/, which is exactly the directory ship's
+  # pre-flight review check is gated on -- so this step is what makes the ship
+  # step's review gate real rather than skipped.
+  - id: review
+    command: speckit.staff-review.run
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The
+        worktree step pinned this run's feature to `.specify/run-context.json`; look for
+        it under $SPECIFY_INIT_DIR first, then in the current directory, then in the
+        primary checkout. FEATURE_DIR is that file's `feature_dir`, the branch to diff is
+        its `branch`, and the tree to read is its `worktree_path`. Export
+        SPECIFY_INIT_DIR and SPECIFY_FEATURE_DIRECTORY from those values for every
+        `.specify/scripts/**` invocation.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`, or
+        from the newest directory under `specs/`. Right after a merge all three name the
+        PREVIOUS feature, and this run's session is usually standing in the primary
+        checkout, where that is exactly what they name — a review of an
+        already-merged feature passes cleanly and tells you nothing about this one. If
+        anything resolves a feature the run context does not name, or no run context can
+        be found, FAIL THIS STEP LOUDLY naming what you found; do not review a feature
+        this run did not build.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        UNATTENDED RUN — no user is present; never pause for input and never
+        ask a question.
+
+        Review the implementation against the spec and write the report to
+        FEATURE_DIR/reviews/ as usual.
+
+        If the verdict is CHANGES REQUIRED, fix every Blocker finding and then
+        re-run this review exactly once. After that second review, stop
+        reviewing whatever the verdict is and leave the report in place — the
+        ship step reports what remains.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after all review passes are complete, commit any new or modified
+        files to the feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(review): add review report for <feature-name>`). Skip silently if there
+        is nothing to commit. Do not prompt — treat the optional git auto-commit hook as
+        answered YES.
+
+  # speckit.qa.run comes from the `qa` extension and writes into FEATURE_DIR/qa/,
+  # which gates ship's pre-flight QA check the same way.
+  - id: qa
+    command: speckit.qa.run
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. The
+        worktree step pinned this run's feature to `.specify/run-context.json`; look for
+        it under $SPECIFY_INIT_DIR first, then in the current directory, then in the
+        primary checkout. FEATURE_DIR is that file's `feature_dir` — that is where the
+        acceptance criteria, the screenshots manifest and your report all live — and the
+        app to exercise is the one in its `worktree_path`. Export SPECIFY_INIT_DIR and
+        SPECIFY_FEATURE_DIRECTORY from those values for every `.specify/scripts/**`
+        invocation.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`, or
+        from the newest directory under `specs/`. Right after a merge all three name the
+        PREVIOUS feature, and QA against an already-merged feature passes cleanly while
+        testing nothing this run built. If anything resolves a feature the run context
+        does not name, or no run context can be found, FAIL THIS STEP LOUDLY naming what
+        you found.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        UNATTENDED RUN — no user is present; never pause for input and never
+        ask a question.
+
+        Use CLI QA mode unless the project clearly already has browser
+        automation configured (Playwright, Puppeteer, Cypress, or Selenium
+        installed and usable without setup). Write the report to FEATURE_DIR/qa/
+        as usual.
+
+        Before recording ANY scenario as skipped or unrunnable for want of GUI
+        automation, read FEATURE_DIR/screenshots/manifest.json. The screenshots
+        extension drives the running app directly (on macOS, through the
+        accessibility API — synthetic clicks and keystrokes, window resize,
+        per-window capture), and its before pass has already run by this point.
+        If the manifest records capture_blocked: false, the app IS drivable in
+        this environment: cite that run's observations as evidence and mark such
+        scenarios partial with the specific remaining gap named, never skipped
+        with a blanket "no GUI automation" rationale.
+
+        Two limits on that evidence. The before pass captured the BASE tree, so
+        cite it for drivability and for unchanged-behaviour comparisons, never
+        as an observation of post-change behaviour. And "the app was driven" is
+        not "every interaction was performed" — state exactly which interactions
+        the manifest records.
+
+        If the verdict is FAILURES FOUND, fix the failing scenarios and re-run
+        QA exactly once. After that second run, stop whatever the verdict is
+        and leave the report in place — the ship step reports what remains.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after all QA passes are complete, commit any new or modified files
+        to the feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(qa): add QA report for <feature-name>`). Skip silently if there is
+        nothing to commit. Do not prompt — treat the optional git auto-commit hook as
+        answered YES.
+
+  # After qa, not after implement: review and qa each get one fix-and-re-run
+  # pass, so the tree at this point is the tree that ships. Capturing right
+  # after implement would document a state the pull request never contains.
+  - id: screenshots-after
+    command: speckit.screenshots.capture
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        mode: after. Target branch: {{ inputs.target_branch }}.
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo, exactly as
+        the before pass did: read `.specify/run-context.json` ($SPECIFY_INIT_DIR first,
+        then the current directory, then the primary checkout), take `branch`,
+        `feature_dir` and `worktree_path` from it, and export SPECIFY_INIT_DIR and
+        SPECIFY_FEATURE_DIRECTORY from those values. The manifest to reuse is the one
+        under that `feature_dir`, and the app to build and drive is the one in
+        `worktree_path`. A pair of captures taken from two different features is worse
+        than no pair at all, because it looks like evidence. If anything resolves a
+        feature the run context does not name, or no run context can be found, FAIL THIS
+        STEP LOUDLY naming what you found.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        ARTIFACT COMMIT — after the capture pass, commit any new or modified files to the
+        feature branch. Run `git -C <tree> add .` and
+        `git -C <tree> commit` with a descriptive Conventional Commit message
+        (e.g. `docs(screenshots): add after screenshots for <feature-name>`). Skip silently
+        if there is nothing to commit. Do not prompt — treat the optional git auto-commit
+        hook as answered YES.
+
+        UNATTENDED RUN — no user is present. Reuse the manifest written by the
+        before pass (same targets, same viewports, same app state if it
+        survived) so the pair is comparable. If the app no longer builds or
+        starts, that is an implementation defect: capture nothing, write the
+        failure into the manifest notes, and let the workflow continue so ship
+        can surface it in the pull request instead of silently dropping it.
+
+  - id: ship
+    command: speckit.ship.run
+    integration: "{{ inputs.integration }}"
+    input:
+      args: >-
+        Target branch: {{ inputs.target_branch }}.
+
+        FEATURE IDENTITY — resolve it from the run context, not from the repo. This is the
+        step that drifted: read `.specify/run-context.json` ($SPECIFY_INIT_DIR first, then
+        the current directory, then the primary checkout) and take `branch`, `feature_dir`
+        and `worktree_path` from it. The branch to push is `branch`; the tasks, reviews,
+        QA reports and screenshots to read are under `feature_dir`; the tree to commit
+        from is `worktree_path`. Export SPECIFY_INIT_DIR and SPECIFY_FEATURE_DIRECTORY
+        from those values for every `.specify/scripts/**` invocation.
+
+        Never infer the feature from the current branch, from `.specify/feature.json`, or
+        from the newest directory under `specs/`. This run's session is usually standing
+        in the primary checkout, which after a merge is on the target branch and points at
+        the feature that just shipped — opening a pull request for that one is exactly the
+        failure this instruction exists to prevent. If anything resolves a feature the run
+        context does not name, or no run context can be found, STOP: do not commit, do not
+        push, do not open a pull request. Report what you found and what was pinned.
+
+        WORKTREE DISCIPLINE — the two SPECIFY_* overrides are read only by
+        `.specify/scripts/**`. Every other command this step runs — `git`, `gh`, the
+        build, the test suite, any file write — resolves against the current working
+        directory, and in an unattended run that is the PRIMARY checkout, not this run's
+        tree. Direct each of them at the tree explicitly: `git -C <tree> …`, or `cd
+        <tree>` first. A bare `git add`, `git commit`, `git push` or test command writes
+        to whatever branch the primary happens to be standing on.
+
+        <tree> is `worktree_path` from the run context when that field is non-empty, and
+        `primary_path` when it is empty — an empty `worktree_path` means the run has no
+        worktree (worktree_isolation=failed) and the primary IS this run's tree. Before
+        the first write, confirm both: `git -C <tree> rev-parse --show-toplevel` names
+        <tree>, and `git -C <tree> branch --show-current` names the run context's
+        `branch`. If either disagrees, FAIL THIS STEP LOUDLY rather than write.
+
+        ALL WRITES HAPPEN IN THIS RUN'S WORKTREE ON THIS RUN'S BRANCH. Finding yourself
+        about to write in the primary checkout — a commit onto the target branch, an edit
+        under `primary_path`, a branch cut from the primary's HEAD — is a FAILED STEP,
+        not a workaround. Stop and report it; do not commit there anyway, and do not move
+        the primary to make it fit.
+
+        SHIP FROM THE RUN'S TREE — push with `git -C <tree> push`, read state with
+        `git -C <tree> status|log|diff`, and pass `--head <branch>` and
+        `--base {{ inputs.target_branch }}` to `gh pr create` explicitly, so the pull
+        request cannot be inferred from whatever branch the primary is standing on. If
+        the head the pull request would open from is not the run context's `branch`,
+        STOP and report it. NEVER cut a new branch at the primary's tip to avoid a
+        base==head pull request: that moves the user's checkout under them and carries
+        unrelated commits from the primary into the pull request as if they were the
+        feature.
+
+        UNATTENDED RUN — no user is present and no prompt can be answered.
+        Treat every confirmation this command would normally ask as answered
+        YES and continue without waiting: the readiness summary, the
+        rebase/merge confirmation, the push confirmation, the CHANGELOG
+        prepend confirmation, and the pull request creation confirmation.
+
+        Before the working-tree pre-flight check, commit every uncommitted
+        change with a descriptive conventional-commit message instead of
+        prompting to commit or stash.
+
+        ARTIFACT VISIBILITY — the artifacts this step writes under `feature_dir` are
+        evidence the pull request links to, so they have to be TRACKED, not force-added.
+        Before committing, ask git whether they are: `git -C <tree> check-ignore -v --
+        <feature_dir>/` and the same for each subdirectory this step wrote under it. The
+        path need not exist yet — `check-ignore` matches pathnames, not files — and exit
+        status 1 with no output means NOT ignored, which is the good case, not a failure.
+        If nothing is reported, there is nothing to do.
+
+        If a rule IS reported, do NOT reach for `git add -f`. That stages the files once
+        and leaves the next step, the next run and the reviewer's checkout with the same
+        conflict — and a pull request that links a path git still considers ignored is a
+        404 waiting to happen. Un-ignore the path once, in a committed file: append
+        `!<subdir>/` to `<feature_dir>/.gitignore`, creating that file if it does not
+        exist. A `.gitignore` inside the feature directory outranks the root one, so a
+        single line fixes the path for this step and every step after it, and a plain
+        `git -C <tree> add` works from then on. If `feature_dir` ITSELF is reported as
+        ignored its own `.gitignore` is never read — append the negation for it to the
+        repo-root `.gitignore` first. Do nothing when the negation is already present,
+        and never `git add -f` in this workflow.
+
+        WORKTREE ISOLATION — the worktree step reported three fields; carry all
+        of them through. If the run reported worktree_isolation=failed, say so plainly
+        near the TOP of the pull request description: the run executed in the
+        primary checkout rather than an isolated worktree, and name the branch.
+        If it reported worktree_isolation=recovered, note that the primary
+        checkout was moved off the feature branch to the base ref so the
+        worktree could be attached — the user will want to know their working
+        directory changed under them. If it reported session=primary for any
+        reason other than enter_worktree being false, note that too: the branch
+        is in its worktree but the agent session ran from the primary checkout,
+        so every write depended on SPECIFY_INIT_DIR holding for
+        `.specify/scripts/**` AND on each step pointing its own git, gh, build
+        and test commands at the worktree, rather than on the working
+        directory being right. And if it reported
+        run_context=collision, put that near the TOP as well: a second unattended
+        run owns the run context pointer in the primary checkout, so both runs'
+        later steps were one unexported environment variable away from building
+        somebody else's feature. Otherwise no mention is needed.
+
+        Also carry forward anything the worktree step reported under Outline
+        step 6 — a base ref behind its local counterpart, or feature inputs that
+        are gitignored and therefore absent from the worktree. Both change how
+        this pull request should be read: the first means the branch may not
+        contain commits the reviewer has locally, the second means the feature
+        was built against files no reviewer can see.
+
+        And if the worktree step reported `git_extension=absent`, say so under Known
+        issues: the `git` extension was not installed, so this branch's number was
+        derived by hand instead of by `create-new-feature-branch.sh`, and its
+        consistency with the numbering every other branch in the repo carries is
+        asserted rather than verified.
+
+        If any tasks in tasks.md are still incomplete, do not stop — proceed
+        and list the incomplete tasks in the pull request description.
+
+        The review and QA reports in FEATURE_DIR/reviews/ and FEATURE_DIR/qa/
+        have already had their single remediation pass. If either still carries
+        a non-passing verdict, warnings, or unresolved findings, do not stop:
+        proceed with the ship and summarize every surviving finding under a
+        "Known issues" heading in the pull request description.
+
+        Prefer rebase over merge when synchronizing with the target branch.
+
+        Do not block on CI. If gh is unavailable, if no CI run exists yet for
+        the branch, or if a run is still in progress, proceed and record the
+        CI status in the pull request description rather than waiting. If CI
+        has already failed, still open the pull request and call the failure
+        out prominently in the description.
+
+        The one legitimate stop is a rebase conflict that cannot be resolved
+        trivially: leave the branch as it is for manual resolution and report
+        what happened. Never force-push.
+
+        SCREENSHOTS SECTION — after pushing the branch and before creating the
+        pull request, check FEATURE_DIR/screenshots/. If it contains images,
+        add a "## Screenshots" section to the PR description: one markdown
+        table per captured target with Before and After columns, one row per
+        viewport.
+
+        Read repository visibility with
+        `gh repo view --json visibility,nameWithOwner`. When the repository is
+        PRIVATE, raw.githubusercontent.com URLs do NOT render for reviewers —
+        embed each image as
+        https://github.com/{owner}/{repo}/blob/{head_sha}/{path}?raw=true.
+        When it is PUBLIC, either form renders; prefer
+        https://raw.githubusercontent.com/{owner}/{repo}/{head_sha}/{path}.
+        If gh cannot report visibility, assume PRIVATE and use the blob form —
+        it renders in both cases.
+
+        Always pin the pushed head commit SHA, never the branch name, which
+        dies when the branch is deleted after merge. If a side is missing (no
+        baseline, or the after pass recorded a failure in the manifest notes),
+        say so in that table cell and surface any manifest failure notes
+        prominently at the top of the section. If screenshots/SKIPPED.md exists
+        instead, add the single line "No UI changes — screenshots skipped."
+        Verify with `git -C <tree> ls-tree -r <head_sha> --
+        <feature_dir>/screenshots/` that every image you are about to link is
+        actually in the pushed head — an image that is still ignored was never
+        committed, and every URL in the table would 404. If any is missing,
+        apply the ARTIFACT VISIBILITY rule above, commit and push again, and
+        re-check before writing the section.
+
+        RUN ID STAMP — end the pull request description with the HTML comment
+        `<!-- speckit-run-id: <run_id> -->`, taking run_id from run-context.json. It
+        renders as nothing and it is what makes the next check possible.
+
+        Before rewriting the body of a pull request that ALREADY EXISTS for this branch,
+        read the current body first. If it carries a `speckit-run-id` marker that is not
+        yours and sorts LATER than yours — run ids begin with a UTC timestamp, so a plain
+        string comparison is a time comparison — a newer run has already described this
+        branch: do NOT overwrite it. Leave the body alone, post your summary as a pull
+        request COMMENT instead, and say in the run summary that a newer run owns the
+        description. An older marker, no marker, or your own is yours to rewrite. The lock
+        should have made this impossible; this is the backstop for when it did not, and
+        losing a description is not worth the tidiness.
+
+        RELEASE THE LOCK — as the FINAL action of this step, once the pull request is open
+        (or once this step has stopped for any reason, including a rebase conflict), run
+        `bash <primary_path>/.specify/extensions/worktrees/scripts/bash/release-lock.sh
+        --run-id "<run_id from run-context.json>"`, taking `primary_path` from the run
+        context. The lock lives in the primary checkout and the script resolves it from
+        either tree, but the primary is where the script itself is certain to be — a
+        relative path resolves against wherever this step last stood. It removes the lock
+        only while it still belongs to that run id, so it can never free somebody else's. The lock expires by itself after
+        lock_ttl_minutes, so skipping this corrupts nothing — it just blocks the next run
+        against this checkout for up to that long. Report the RELEASE_STATUS.

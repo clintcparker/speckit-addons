@@ -11,6 +11,7 @@ installable.
 | [`yolo-rest-opus`](yolo-rest-opus/) | 0.1.0 | `yolo` minus `specify`, for an already-specified feature — `worktree` → `plan` → `tasks` → `implement`, every step on a pinned model (default `claude-opus-5-5`) |
 | [`send-it`](send-it/) | 0.8.0 | Spec to PR, unattended — `yolo` plus screenshots and `ship`, ending in an open pull request |
 | [`send-it-checked`](send-it-checked/) | 0.9.0 | `send-it` plus staff review and QA, each with one fix-and-re-run pass |
+| [`build-it-checked`](build-it-checked/) | 0.1.0 | `send-it-checked` minus `specify`, for an already-specified feature — plan through ship with review and QA, every step on a pinned model (default `claude-opus-5-5`) |
 
 ## Install
 
