@@ -31,7 +31,7 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo")
+WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo", "yolo-rest-opus")
 CAPTURE_COMMAND = REPO_ROOT / "extensions" / "screenshots" / "commands" / "capture.md"
 
 # Every markdown file this repo ships as agent-facing instructions. A helper
