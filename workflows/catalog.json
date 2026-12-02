@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-08-17T00:00:00Z",
+  "updated_at": "2026-12-02T00:00:00Z",
   "catalog_url": "https://raw.githubusercontent.com/clintcparker/speckit-addons/main/workflows/catalog.json",
   "workflows": {
     "send-it": {
@@ -81,6 +81,60 @@
       ],
       "created_at": "2026-07-29T00:00:00Z",
       "updated_at": "2026-08-17T00:00:00Z"
+    },
+    "yolo-rest-opus": {
+      "id": "yolo-rest-opus",
+      "name": "Rest of the SDD cycle on a pinned model - no gates",
+      "description": "For a feature that is already specified: worktree → plan → tasks → implement without review gates, every step on a pinned model (default claude-opus-5-5). Requires the `worktrees` extension.",
+      "author": "clintcparker",
+      "version": "0.1.0",
+      "url": "https://raw.githubusercontent.com/clintcparker/speckit-addons/yolo-rest-opus-v0.1.0/workflows/yolo-rest-opus/workflow.yml",
+      "repository": "https://github.com/clintcparker/speckit-addons",
+      "homepage": "https://github.com/clintcparker/speckit-addons/tree/main/workflows/yolo-rest-opus",
+      "documentation": "https://github.com/clintcparker/speckit-addons/blob/yolo-rest-opus-v0.1.0/workflows/yolo-rest-opus/README.md",
+      "changelog": "https://github.com/clintcparker/speckit-addons/blob/yolo-rest-opus-v0.1.0/workflows/yolo-rest-opus/CHANGELOG.md",
+      "license": "MIT",
+      "requires": {
+        "speckit_version": ">=0.8.12"
+      },
+      "tags": [
+        "sdd",
+        "no-gates",
+        "automation",
+        "resume",
+        "pinned-model"
+      ],
+      "created_at": "2026-12-02T00:00:00Z",
+      "updated_at": "2026-12-02T00:00:00Z"
+    },
+    "build-it-checked": {
+      "id": "build-it-checked",
+      "name": "Existing spec to PR, unattended, with review and QA, on a pinned model",
+      "description": "send-it-checked for a feature that is already specified: worktree → plan → tasks → screenshots → implement → review → QA → screenshots → ship, every step on a pinned model (default claude-opus-5-5). Requires the `worktrees`, `screenshots`, `ship`, `staff-review` and `qa` extensions.",
+      "author": "clintcparker",
+      "version": "0.1.0",
+      "url": "https://raw.githubusercontent.com/clintcparker/speckit-addons/build-it-checked-v0.1.0/workflows/build-it-checked/workflow.yml",
+      "repository": "https://github.com/clintcparker/speckit-addons",
+      "homepage": "https://github.com/clintcparker/speckit-addons/tree/main/workflows/build-it-checked",
+      "documentation": "https://github.com/clintcparker/speckit-addons/blob/build-it-checked-v0.1.0/workflows/build-it-checked/README.md",
+      "changelog": "https://github.com/clintcparker/speckit-addons/blob/build-it-checked-v0.1.0/workflows/build-it-checked/CHANGELOG.md",
+      "license": "MIT",
+      "requires": {
+        "speckit_version": ">=0.8.12"
+      },
+      "tags": [
+        "sdd",
+        "automation",
+        "release",
+        "pull-request",
+        "review",
+        "qa",
+        "screenshots",
+        "resume",
+        "pinned-model"
+      ],
+      "created_at": "2026-12-02T00:00:00Z",
+      "updated_at": "2026-12-02T00:00:00Z"
     }
   }
 }

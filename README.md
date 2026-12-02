@@ -19,8 +19,10 @@ does not register the others. Each section below has its own `catalog add`.
 | ID | Version | Description |
 |---|---|---|
 | [`yolo`](workflows/yolo/) | 0.9.0 | Full SDD cycle — `worktree` → `specify` → `plan` → `tasks` → `implement`, no review gates |
+| [`yolo-rest-opus`](workflows/yolo-rest-opus/) | 0.1.0 | `yolo` minus `specify`, for an already-specified feature — `worktree` → `plan` → `tasks` → `implement`, every step on a pinned model (default `claude-opus-5-5`) |
 | [`send-it`](workflows/send-it/) | 0.10.0 | Spec to PR, unattended — `yolo` plus screenshots and `ship`, ending in an open pull request |
 | [`send-it-checked`](workflows/send-it-checked/) | 0.11.0 | `send-it` plus staff review and QA, each with one fix-and-re-run pass |
+| [`build-it-checked`](workflows/build-it-checked/) | 0.1.0 | `send-it-checked` minus `specify`, for an already-specified feature — plan through ship with review and QA, every step on a pinned model (default `claude-opus-5-5`) |
 
 ```bash
 specify workflow catalog add \

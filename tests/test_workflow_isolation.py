@@ -23,7 +23,7 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo")
+WORKFLOW_IDS = ("send-it", "send-it-checked", "yolo", "yolo-rest-opus", "build-it-checked")
 
 
 def load(workflow_id: str) -> dict:
